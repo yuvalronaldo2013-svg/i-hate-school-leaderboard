@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: i-hate-school-leaderboard
+    runtime: static
+    buildCommand: echo "Static site - no build needed"
+    staticPublishPath: .
