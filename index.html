@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>I Hate School Leaderboard</title>
+<style>
+body{font-family:Arial,sans-serif;background:#111827;color:#f9fafb;margin:0;padding:32px 16px}
+main{max-width:680px;margin:auto}
+h1{text-align:center;font-size:2.4rem}
+form{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:24px 0}
+input,button{padding:12px;border-radius:10px;border:0;font-size:1rem}
+input{background:#1f2937;color:#fff}
+button{background:#f59e0b;color:#111827;font-weight:bold;cursor:pointer}
+ol{padding:0;list-style:none}
+li{display:flex;justify-content:space-between;background:#1f2937;margin:8px 0;padding:14px 18px;border-radius:12px}
+.empty{text-align:center;color:#d1d5db}
+</style>
+</head>
+<body>
+<main>
+<h1>🏆 I Hate School Leaderboard</h1>
+<form id="form">
+<input id="name" placeholder="שם" required maxlength="40">
+<input id="score" type="number" placeholder="ניקוד" required>
+<button type="submit">הוספה</button>
+<button type="button" id="reset">איפוס</button>
+</form>
+<ol id="list"></ol>
+<p class="empty" id="empty">אין עדיין תוצאות. הוסיפו את הראשונה!</p>
+</main>
+<script>
+const key='i-hate-school-leaderboard';
+let rows=JSON.parse(localStorage.getItem(key)||'[]');
+const list=document.getElementById('list');
+const empty=document.getElementById('empty');
+function render(){
+ rows.sort((a,b)=>b.score-a.score);
+ list.innerHTML=rows.map((r,i)=>'<li><span>'+(i+1)+'. '+r.name.replace(/[<>&\"]/g,'')+'</span><strong>'+r.score+'</strong></li>').join('');
+ empty.style.display=rows.length?'none':'block';
+ localStorage.setItem(key,JSON.stringify(rows));
+}
+document.getElementById('form').addEventListener('submit',e=>{
+ e.preventDefault();
+ rows.push({name:document.getElementById('name').value.trim(),score:Number(document.getElementById('score').value)});
+ e.target.reset();render();
+});
+document.getElementById('reset').addEventListener('click',()=>{rows=[];render();});
+render();
+</script>
+</body>
+</html>
