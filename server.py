@@ -20,6 +20,9 @@ API:
   GET  /api/leaderboard?limit=10
   POST /api/scores        -> {"player": "yuval", "character": "אורי",
                               "distance": 1234, "coins": 56}
+  POST /api/heartbeat     -> {"player": "yuval", "character": "אורי",
+                              "state": "lobby"|"running"} (v43, every ~20s)
+  GET  /api/online        -> players seen in the last 60s (admin panel)
 """
 
 import hmac
@@ -55,6 +58,11 @@ RATE_LIMIT_WINDOW = 60.0
 _rate_lock = threading.Lock()
 _rate_hits = defaultdict(deque)
 _write_lock = threading.Lock()
+# v43 presence: player name -> {character, state, seen(monotonic)}.
+# In-memory only; a restart just means everyone reappears on next beat.
+ONLINE_WINDOW = 60.0
+_online_lock = threading.Lock()
+_online = {}
 
 CHARACTERS = [
     "אורי", "ישי", "יאיר", "גלעד", "בועז", "שחר", "איתן", "עמית",
@@ -165,10 +173,60 @@ class Handler(BaseHTTPRequestHandler):
                     (limit,),
                 ).fetchall()
             self._json(200, {"leaderboard": [dict(r) for r in rows]})
+        elif parsed.path == "/api/online":
+            now = time.monotonic()
+            with _online_lock:
+                stale = [k for k, v in _online.items()
+                         if now - v["seen"] > ONLINE_WINDOW]
+                for k in stale:
+                    del _online[k]
+                rows = [
+                    {"player": name, "character": v["character"],
+                     "state": v["state"],
+                     "seconds_ago": int(now - v["seen"])}
+                    for name, v in sorted(
+                        _online.items(), key=lambda kv: -kv[1]["seen"])
+                ]
+            self._json(200, {"online": rows, "count": len(rows)})
         else:
             self._json(404, {"error": "not found"})
 
+    def _heartbeat(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 1024:
+                self._json(413, {"error": "payload too large"})
+                return
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError
+            raw_player, raw_char = payload["player"], payload["character"]
+            if not isinstance(raw_player, str) or not isinstance(raw_char, str):
+                raise ValueError
+            player = "".join(
+                c for c in raw_player.strip() if c.isprintable() and c not in "<>"
+            )[:32].strip()
+            character = raw_char.strip()
+            state = payload.get("state", "lobby")
+            if state not in ("lobby", "running"):
+                state = "lobby"
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            self._json(400, {"error": "expected player, character, state"})
+            return
+        if not player or character not in CHARACTERS:
+            self._json(400, {"error": "unknown player or character"})
+            return
+        with _online_lock:
+            if len(_online) > 500:  # bound memory against name spam
+                _online.clear()
+            _online[player] = {"character": character, "state": state,
+                               "seen": time.monotonic()}
+        self._json(200, {"ok": True})
+
     def do_POST(self):
+        if urlparse(self.path).path == "/api/heartbeat":
+            self._heartbeat()
+            return
         if urlparse(self.path).path != "/api/scores":
             self._json(404, {"error": "not found"})
             return
