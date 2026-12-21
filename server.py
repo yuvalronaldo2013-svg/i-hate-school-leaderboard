@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Leaderboard server for yuval's Godot endless runner.
+
+Zero dependencies (Python standard library only). Stores scores in SQLite.
+
+Run:    python3 server.py            # http://127.0.0.1:8765
+Render: PORT is injected by Render; HOST defaults to 0.0.0.0 there
+        (detected via the RENDER env var Render sets automatically).
+Env:    PORT=8765  HOST=127.0.0.1  SCORES_DB=scores.db
+        GAME_SECRET=<optional>  if set, POST /api/scores must send a
+        matching X-Game-Key header. Leave unset until the game client
+        sends it, or every submission will be rejected. Note: a secret
+        shipped inside an APK can be extracted — this only stops casual
+        curl spam, it is not real anti-cheat.
+
+API:
+  GET  /                  -> small status page
+  GET  /api/health        -> {"ok": true}
+  GET  /api/characters    -> the 20 character names
+  GET  /api/leaderboard?limit=10
+  POST /api/scores        -> {"player": "yuval", "character": "אורי",
+                              "distance": 1234, "coins": 56}
+"""
+
+import hmac
+import json
+import os
+import sqlite3
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+# Render injects PORT and sets RENDER=true; bind all interfaces there so
+# Render's router can reach us. Locally, stay on localhost by default.
+HOST = os.environ.get("HOST", "0.0.0.0" if os.environ.get("RENDER") else "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8765"))
+DB_PATH = os.environ.get(
+    "SCORES_DB", str(Path(__file__).resolve().parent / "scores.db")
+)
+
+GAME_SECRET = os.environ.get("GAME_SECRET", "")
+
+# Plausibility caps (basic anti-cheat). Game speed tops out ~36 m/s, so
+# 500 km is ~4 hours of perfect play; coin lines spawn roughly every 2 m
+# (x2 with bonuses), so 2 coins/metre + slack is generous for real runs.
+MAX_DISTANCE = 500_000
+MAX_COINS = 200_000
+# POST rate limit per client IP (in-memory; resets on restart, fine here).
+RATE_LIMIT_POSTS = 10
+RATE_LIMIT_WINDOW = 60.0
+_rate_lock = threading.Lock()
+_rate_hits = defaultdict(deque)
+_write_lock = threading.Lock()
+
+CHARACTERS = [
+    "אורי", "ישי", "יאיר", "גלעד", "בועז", "שחר", "איתן", "עמית",
+    "שלמה", "וינגלס", "אוחיון", "מטר", "עידו המלבב", "ענבר", "יובל", "אמיתי", "דודו הגבר", "עומר", "נטע", "חיים",
+]
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS scores (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               player TEXT NOT NULL,
+               character TEXT NOT NULL,
+               distance INTEGER NOT NULL,
+               coins INTEGER NOT NULL,
+               created_at TEXT NOT NULL
+           )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scores_distance "
+        "ON scores (distance DESC, coins DESC)"
+    )
+    return conn
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "IHSLeaderboard/1.0"
+    sys_version = ""
+
+    def _client_ip(self):
+        # Behind Render's router the socket peer is the proxy; the real
+        # client is the first X-Forwarded-For hop. Only trust that header
+        # on Render — locally it would be trivially spoofable.
+        if os.environ.get("RENDER"):
+            xff = self.headers.get("X-Forwarded-For", "")
+            if xff:
+                return xff.split(",")[0].strip()
+        return self.client_address[0]
+
+    def _rate_limited(self):
+        now = time.monotonic()
+        with _rate_lock:
+            hits = _rate_hits[self._client_ip()]
+            while hits and now - hits[0] > RATE_LIMIT_WINDOW:
+                hits.popleft()
+            if len(hits) >= RATE_LIMIT_POSTS:
+                return True
+            hits.append(now)
+            # Opportunistic cleanup so the dict cannot grow forever.
+            if len(_rate_hits) > 10_000:
+                for ip in [k for k, v in _rate_hits.items() if not v]:
+                    del _rate_hits[ip]
+        return False
+
+    def log_message(self, fmt, *args):  # keep console quiet-ish
+        print(f"{self.address_string()} {fmt % args}")
+
+    def _send(self, code, body, content_type="application/json; charset=utf-8"):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Game-Key")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def do_OPTIONS(self):
+        self._send(204, b"")
+
+    def do_HEAD(self):
+        if urlparse(self.path).path in ("/", "/api/health"):
+            self._send(200, b"")
+        else:
+            self._send(404, b"")
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            self._send(
+                200,
+                "<!doctype html><meta charset=utf-8>"
+                "<title>Endless Runner Server</title>"
+                "<h1>🏃 Endless Runner Server</h1>"
+                "<p>השרת עובד. נסה <a href='/api/leaderboard'>/api/leaderboard</a></p>",
+                "text/html; charset=utf-8",
+            )
+        elif parsed.path == "/api/health":
+            self._json(200, {"ok": True})
+        elif parsed.path == "/api/characters":
+            self._json(200, {"characters": CHARACTERS})
+        elif parsed.path == "/api/leaderboard":
+            try:
+                limit = int(parse_qs(parsed.query).get("limit", ["10"])[0])
+            except ValueError:
+                limit = 10
+            limit = max(1, min(limit, 100))
+            with db() as conn:
+                rows = conn.execute(
+                    "SELECT player, character, distance, coins, created_at "
+                    "FROM scores ORDER BY distance DESC, coins DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            self._json(200, {"leaderboard": [dict(r) for r in rows]})
+        else:
+            self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/api/scores":
+            self._json(404, {"error": "not found"})
+            return
+        if GAME_SECRET and not hmac.compare_digest(
+            self.headers.get("X-Game-Key", ""), GAME_SECRET
+        ):
+            self._json(401, {"error": "bad game key"})
+            return
+        if self._rate_limited():
+            self._json(429, {"error": "too many submissions, slow down"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 4096:  # score payload is tiny
+                self._json(413, {"error": "payload too large"})
+                return
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError
+            raw_player, raw_char = payload["player"], payload["character"]
+            distance, coins = payload["distance"], payload["coins"]
+            if not isinstance(raw_player, str) or not isinstance(raw_char, str):
+                raise ValueError
+            # bool is a subclass of int — reject it and floats/strings.
+            if type(distance) is not int or type(coins) is not int:
+                raise ValueError
+            # Strip control chars / angle brackets from the display name.
+            player = "".join(
+                c for c in raw_player.strip() if c.isprintable() and c not in "<>"
+            )[:32].strip()
+            character = raw_char.strip()
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            self._json(400, {"error": "expected player, character, distance, coins"})
+            return
+        if not player or character not in CHARACTERS:
+            self._json(400, {"error": "unknown player or character"})
+            return
+        if not (0 <= distance <= MAX_DISTANCE and 0 <= coins <= MAX_COINS):
+            self._json(400, {"error": "score out of range"})
+            return
+        if coins > distance * 2 + 500:  # more coins than the track can hold
+            self._json(400, {"error": "coins implausible for distance"})
+            return
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        with _write_lock, db() as conn:
+            # Idempotent retry: the game may re-send after a wake-up
+            # timeout. An identical score in the last 10 min returns the
+            # existing row instead of double-counting.
+            dup = conn.execute(
+                "SELECT id FROM scores WHERE player=? AND character=? "
+                "AND distance=? AND coins=? AND created_at >= ? "
+                "ORDER BY id DESC LIMIT 1",
+                (player, character, distance, coins,
+                 datetime.fromtimestamp(now_dt.timestamp() - 600,
+                                        timezone.utc).isoformat()),
+            ).fetchone()
+            if dup:
+                rank = conn.execute(
+                    "SELECT COUNT(*) + 1 AS r FROM scores WHERE distance > ?",
+                    (distance,),
+                ).fetchone()["r"]
+                self._json(200, {"id": dup["id"], "rank": rank, "duplicate": True})
+                return
+            cur = conn.execute(
+                "INSERT INTO scores (player, character, distance, coins, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (player, character, distance, coins, now),
+            )
+            rank = conn.execute(
+                "SELECT COUNT(*) + 1 AS r FROM scores WHERE distance > ?",
+                (distance,),
+            ).fetchone()["r"]
+        self._json(201, {"id": cur.lastrowid, "rank": rank})
+
+
+if __name__ == "__main__":
+    db().close()
+    print(f"Endless Runner server on http://{HOST}:{PORT}  (db: {DB_PATH})")
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

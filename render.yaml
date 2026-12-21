@@ -1,6 +1,25 @@
+# Render Blueprint for the "I Hate School" leaderboard server.
+# Free plan only — no payment method. Render injects PORT; server.py
+# binds 0.0.0.0 when the RENDER env var is present (set automatically).
+# Files must be at the Git repo root for this Blueprint to be found.
 services:
   - type: web
     name: i-hate-school-leaderboard
-    runtime: static
-    buildCommand: echo "Static site - no build needed"
-    staticPublishPath: .
+    runtime: python # current field name; older guides use deprecated `env:`
+    plan: free
+    region: frankfurt # closest Render region to Israel
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: PYTHON_VERSION
+        value: "3.12"
+      # GAME_SECRET intentionally NOT set: only add it (in the Render
+      # dashboard, never in Git) after the game client sends the matching
+      # X-Game-Key header, otherwise all score submissions get 401.
+      # SCORES_DB intentionally unset: defaults to ./scores.db next to
+      # server.py. NOTE: free-plan filesystem is ephemeral — scores are
+      # lost on spin-down (15 min idle), redeploy and restart. See README.
