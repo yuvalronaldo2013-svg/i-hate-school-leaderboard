@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Leaderboard server for yuval's Godot endless runner.
 
-Zero dependencies (Python standard library only). Stores scores in SQLite.
+Stores scores in Postgres when DATABASE_URL is set (Neon free tier —
+scores survive Render restarts/redeploys), else local SQLite.
 
 Run:    python3 server.py            # http://127.0.0.1:8765
 Render: PORT is injected by Render; HOST defaults to 0.0.0.0 there
         (detected via the RENDER env var Render sets automatically).
 Env:    PORT=8765  HOST=127.0.0.1  SCORES_DB=scores.db
+        DATABASE_URL=postgresql://...  (optional; enables Postgres)
         GAME_SECRET=<optional>  if set, POST /api/scores must send a
         matching X-Game-Key header. Leave unset until the game client
         sends it, or every submission will be rejected. Note: a secret
@@ -48,6 +50,7 @@ DB_PATH = os.environ.get(
 )
 
 GAME_SECRET = os.environ.get("GAME_SECRET", "")
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
 # v47 in-game updates: bump these three on EVERY new game build, then
 # push to GitHub (Render auto-deploys; if not, Manual Deploy in the
@@ -80,12 +83,67 @@ CHARACTERS = [
 ]
 
 
+def _is_pg():
+    return DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+
+class _Conn:
+    """Thin wrapper: same ? placeholders + dict rows on SQLite/Postgres."""
+
+    def __init__(self):
+        if _is_pg():
+            import psycopg
+            from psycopg.rows import dict_row
+            self._c = psycopg.connect(DATABASE_URL, row_factory=dict_row,
+                                      connect_timeout=10)
+            self._pg = True
+        else:
+            self._c = sqlite3.connect(DB_PATH, timeout=10)
+            self._c.row_factory = sqlite3.Row
+            self._pg = False
+
+    def execute(self, sql, params=()):
+        if self._pg:
+            sql = sql.replace("?", "%s")
+        return self._c.execute(sql, params)
+
+    def insert_score(self, player, character, distance, coins, now):
+        if self._pg:
+            row = self.execute(
+                "INSERT INTO scores (player, character, distance, coins, created_at) "
+                "VALUES (?, ?, ?, ?, ?) RETURNING id",
+                (player, character, distance, coins, now)).fetchone()
+            return row["id"]
+        cur = self.execute(
+            "INSERT INTO scores (player, character, distance, coins, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (player, character, distance, coins, now))
+        return cur.lastrowid
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if exc[0] is None:
+                self._c.commit()
+            else:
+                self._c.rollback()
+        finally:
+            self._c.close()
+        return False
+
+    def close(self):
+        self._c.close()
+
+
 def db():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.row_factory = sqlite3.Row
+    conn = _Conn()
+    id_col = "id BIGSERIAL PRIMARY KEY" if conn._pg else \
+        "id INTEGER PRIMARY KEY AUTOINCREMENT"
     conn.execute(
-        """CREATE TABLE IF NOT EXISTS scores (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
+        f"""CREATE TABLE IF NOT EXISTS scores (
+               {id_col},
                player TEXT NOT NULL,
                character TEXT NOT NULL,
                distance INTEGER NOT NULL,
@@ -97,6 +155,7 @@ def db():
         "CREATE INDEX IF NOT EXISTS idx_scores_distance "
         "ON scores (distance DESC, coins DESC)"
     )
+    conn._c.commit()
     return conn
 
 
@@ -305,19 +364,16 @@ class Handler(BaseHTTPRequestHandler):
                 ).fetchone()["r"]
                 self._json(200, {"id": dup["id"], "rank": rank, "duplicate": True})
                 return
-            cur = conn.execute(
-                "INSERT INTO scores (player, character, distance, coins, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (player, character, distance, coins, now),
-            )
+            new_id = conn.insert_score(player, character, distance, coins, now)
             rank = conn.execute(
                 "SELECT COUNT(*) + 1 AS r FROM scores WHERE distance > ?",
                 (distance,),
             ).fetchone()["r"]
-        self._json(201, {"id": cur.lastrowid, "rank": rank})
+        self._json(201, {"id": new_id, "rank": rank})
 
 
 if __name__ == "__main__":
     db().close()
-    print(f"Endless Runner server on http://{HOST}:{PORT}  (db: {DB_PATH})")
+    print(f"Endless Runner server on http://{HOST}:{PORT}  "
+          f"(db: {'postgres' if _is_pg() else DB_PATH})")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
