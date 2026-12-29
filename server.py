@@ -73,9 +73,9 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")
 # push to GitHub (Render auto-deploys; if not, Manual Deploy in the
 # dashboard). The game shows a download banner in the lobby when
 # LATEST_VERSION is higher than the installed build.
-LATEST_VERSION = 65
-LATEST_APK_URL = "https://drive.usercontent.google.com/download?id=1lfAYuAHU6guLun2zW8jfcrJ9EUHfuy2c&export=download&confirm=t"
-LATEST_NOTES = "ינון עם ריז, UI חדש, ריקודים ושירים חדשים"
+LATEST_VERSION = 66
+LATEST_APK_URL = "https://muse.ai/files/1554497484410174/1505673541529848/jjf8gzb8g6ojq9d97e2xds3q/I-hate-school-v66.apk"
+LATEST_NOTES = "מודלים משופרים, קוד אדמין מתוקן"
 
 # Plausibility caps (basic anti-cheat). Game speed tops out ~36 m/s, so
 # 500 km is ~4 hours of perfect play; coin lines spawn roughly every 2 m
