@@ -74,7 +74,7 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")
 # dashboard). The game shows a download banner in the lobby when
 # LATEST_VERSION is higher than the installed build.
 LATEST_VERSION = 66
-LATEST_APK_URL = "https://muse.ai/files/1554497484410174/1505673541529848/jjf8gzb8g6ojq9d97e2xds3q/I-hate-school-v66.apk"
+LATEST_APK_URL = "https://muse.ai/files/1554497484410174/1748350447020602/7ngw12t1alqakrm3w6d68jr8/I-hate-school-v66.apk"
 LATEST_NOTES = "מודלים משופרים, קוד אדמין מתוקן"
 
 # Plausibility caps (basic anti-cheat). Game speed tops out ~36 m/s, so
